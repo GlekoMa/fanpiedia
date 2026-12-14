@@ -64,15 +64,88 @@ export function byDateDesc(a: Episode, b: Episode): number {
   return b.date.localeCompare(a.date)
 }
 
-/** 一部电影的全部出现记录（新→旧） */
-export function getMovieAppearances(movieId: string): MovieAppearance[] {
-  const out: MovieAppearance[] = []
+// ============================================================
+// 预计算索引
+// 电影页 / 导演页会在一次渲染里问上千次「这部电影几期」「这位导演几期」，
+// 每次都全表扫描会把页面拖到秒级，所以这里一次性建好只读索引，之后全部 O(1) 查表。
+// 懒初始化：第一次调用相关函数时才建，不影响首屏无关页面。
+// ============================================================
+
+interface MovieStatEntry {
+  main: number
+  mentioned: number
+  total: number
+}
+
+const EMPTY_MOVIES: Movie[] = []
+
+let indexBuilt = false
+/** movieId -> 出现记录（已按日期新→旧） */
+const movieAppearanceIndex = new Map<string, MovieAppearance[]>()
+/** movieId -> 出现次数 */
+const movieStatIndex = new Map<string, MovieStatEntry>()
+/** 导演 id（中文名）-> 在库作品（已按年份新→旧） */
+const directorMovieIndex = new Map<string, Movie[]>()
+/** 导演 id（中文名）-> 作品被提及的期数（按 episodes 原始顺序） */
+const directorEpisodeIndex = new Map<string, Set<Episode>>()
+
+function buildIndexes() {
+  indexBuilt = true
+
+  // 一次遍历 episodes：电影出现记录、电影统计、导演提及期数
   for (const ep of episodes) {
     for (const em of ep.movies) {
-      if (em.movieId === movieId) out.push({ episode: ep, role: em.role })
+      const apps = movieAppearanceIndex.get(em.movieId)
+      if (apps) apps.push({ episode: ep, role: em.role })
+      else movieAppearanceIndex.set(em.movieId, [{ episode: ep, role: em.role }])
+
+      const st = movieStatIndex.get(em.movieId) ?? { main: 0, mentioned: 0, total: 0 }
+      st.total++
+      if (em.role === 'main') st.main++
+      else if (em.role === 'mentioned') st.mentioned++
+      movieStatIndex.set(em.movieId, st)
+
+      const directors = movieMap.get(em.movieId)?.directors
+      if (directors) {
+        for (const d of directors) {
+          const eps = directorEpisodeIndex.get(d.zh)
+          if (eps) eps.add(ep)
+          else directorEpisodeIndex.set(d.zh, new Set([ep]))
+        }
+      }
     }
   }
-  return out.sort((a, b) => byDateDesc(a.episode, b.episode))
+
+  // 倒排索引的日期排序（与旧的「先收集再 sort」一致：稳定排序，同日保持 episodes 顺序）
+  for (const apps of movieAppearanceIndex.values()) {
+    apps.sort((a, b) => byDateDesc(a.episode, b.episode))
+  }
+
+  // 一次遍历 movies：导演 id -> 作品（保持 movies 原始顺序，供稳定排序）
+  for (const m of movies) {
+    if (!m.directors) continue
+    const seen = new Set<string>()
+    for (const d of m.directors) {
+      if (seen.has(d.zh)) continue
+      seen.add(d.zh)
+      const list = directorMovieIndex.get(d.zh)
+      if (list) list.push(m)
+      else directorMovieIndex.set(d.zh, [m])
+    }
+  }
+  for (const list of directorMovieIndex.values()) {
+    list.sort((a, b) => (b.year ?? 0) - (a.year ?? 0))
+  }
+}
+
+function ensureIndexes() {
+  if (!indexBuilt) buildIndexes()
+}
+
+/** 一部电影的全部出现记录（新→旧） */
+export function getMovieAppearances(movieId: string): MovieAppearance[] {
+  ensureIndexes()
+  return movieAppearanceIndex.get(movieId)?.slice() ?? []
 }
 
 /** 一位嘉宾出场的全部期数（新→旧） */
@@ -84,17 +157,20 @@ export function getGuestEpisodes(guestId: string): Episode[] {
   return out.sort(byDateDesc)
 }
 
-/** 一位导演的全部在库作品（按年份新→旧，无年份排后） */
+/** 一位导演的全部在库作品（按年份新→旧，无年份排后）。返回的是只读索引，请勿原地修改。 */
 export function getDirectorMovies(directorId: string): Movie[] {
-  const out = movies.filter((m) => m.directors?.some((d) => d.zh === directorId))
-  return out.sort((a, b) => (b.year ?? 0) - (a.year ?? 0))
+  ensureIndexes()
+  return directorMovieIndex.get(directorId) ?? EMPTY_MOVIES
 }
 
 /** 一位导演的作品被提及的全部节目（新→旧，含每期涉及的作品） */
 export function getDirectorEpisodes(directorId: string): { episode: Episode; films: Movie[] }[] {
+  ensureIndexes()
+  const hinted = directorEpisodeIndex.get(directorId)
+  if (!hinted || hinted.size === 0) return []
   const filmIds = new Set(getDirectorMovies(directorId).map((m) => m.id))
   const out: { episode: Episode; films: Movie[] }[] = []
-  for (const ep of episodes) {
+  for (const ep of hinted) {
     const hits = ep.movies.filter((em) => filmIds.has(em.movieId))
     if (hits.length > 0) {
       out.push({
@@ -108,16 +184,18 @@ export function getDirectorEpisodes(directorId: string): { episode: Episode; fil
 
 /** 导演热度：其作品被提及的总期数 */
 export function directorMentionCount(directorId: string): number {
-  return getDirectorEpisodes(directorId).length
+  ensureIndexes()
+  return directorEpisodeIndex.get(directorId)?.size ?? 0
 }
 
 /** 电影出现统计 */
 export function movieStats(movieId: string) {
-  const apps = getMovieAppearances(movieId)
+  ensureIndexes()
+  const st = movieStatIndex.get(movieId)
   return {
-    main: apps.filter((a) => a.role === 'main').length,
-    mentioned: apps.filter((a) => a.role === 'mentioned').length,
-    total: apps.length,
+    main: st?.main ?? 0,
+    mentioned: st?.mentioned ?? 0,
+    total: st?.total ?? 0,
   }
 }
 
@@ -142,6 +220,36 @@ export function siteStats() {
     er: episodes.filter((e) => seriesGroup(e.series) === 'er').length,
     other: episodes.filter((e) => seriesGroup(e.series) === 'other').length,
   }
+}
+
+// ============================================================
+// 归一化搜索字段
+// 列表页每敲一个键都要匹配 4000 部电影 / 2000 位导演，逐条 toLowerCase 是纯浪费。
+// 这里懒初始化、整站共用；数组顺序与 movies / directors 一一对应。
+// ============================================================
+
+let movieLowerTitlesCache: string[] | null = null
+let movieIndexCache: Map<string, number> | null = null
+let directorLowerFieldsCache: { zh: string[]; en: string[] } | null = null
+
+/** 小写片名，按 movies 顺序 */
+export function movieLowerTitles(): string[] {
+  return (movieLowerTitlesCache ??= movies.map((m) => m.title.toLowerCase()))
+}
+
+/** 按 movieId 取小写片名（未收录返回 undefined） */
+export function movieLowerTitle(movieId: string): string | undefined {
+  const index = (movieIndexCache ??= new Map(movies.map((m, i) => [m.id, i])))
+  const i = index.get(movieId)
+  return i === undefined ? undefined : movieLowerTitles()[i]
+}
+
+/** 小写中文名 / 外文名（无外文名给空串），按 directors 顺序 */
+export function directorLowerFields(): { zh: string[]; en: string[] } {
+  return (directorLowerFieldsCache ??= {
+    zh: directors.map((d) => d.zh.toLowerCase()),
+    en: directors.map((d) => (d.en ? d.en.toLowerCase() : '')),
+  })
 }
 
 // ============================================================
