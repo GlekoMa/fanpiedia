@@ -5,10 +5,12 @@ import { VitePWA } from "vite-plugin-pwa"
 import { inspectAttr } from 'kimi-plugin-inspect-react'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   base: './',
   plugins: [
-    inspectAttr(),
+    // code-path 仅供开发时在浏览器里定位源码；生产构建会把它写进每个元素（约 4.8 万处），
+    // 白白增大产物并暴露源码路径，所以只在 dev server 启用。
+    ...(command === 'serve' ? [inspectAttr()] : []),
     react(),
     VitePWA({
       registerType: 'autoUpdate',
@@ -44,4 +46,4 @@ export default defineConfig({
       "@": path.resolve(__dirname, "./src"),
     },
   },
-});
+}));
