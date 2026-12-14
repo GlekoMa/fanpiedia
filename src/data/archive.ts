@@ -149,11 +149,20 @@ export function siteStats() {
 // 全局搜索：电影（片名/拼音）、嘉宾、节目（标题/期号）
 // ============================================================
 
+export interface SearchScores {
+  movies: number
+  guests: number
+  directors: number
+  episodes: number
+}
+
 export interface SearchResults {
   movies: Movie[]
   guests: Guest[]
   directors: Director[]
   episodes: Episode[]
+  /** 各组首条的匹配等级，用于跨分类排序（无结果时为 Infinity） */
+  topScores: SearchScores
 }
 
 interface Scored<T> {
@@ -348,9 +357,19 @@ function episodeCodeScore(e: Episode, q2: string): number | null {
   return null
 }
 
+function emptySearchResults(): SearchResults {
+  return {
+    movies: [],
+    guests: [],
+    directors: [],
+    episodes: [],
+    topScores: { movies: Infinity, guests: Infinity, directors: Infinity, episodes: Infinity },
+  }
+}
+
 export function searchAll(query: string): SearchResults {
   const q = query.trim().toLowerCase()
-  if (!q) return { movies: [], guests: [], directors: [], episodes: [] }
+  if (!q) return emptySearchResults()
   const qPy = normalizePy(q)
   const q2 = normalizeEpCode(q)
 
@@ -371,10 +390,20 @@ export function searchAll(query: string): SearchResults {
       a.item.id.localeCompare(b.item.id),
   )
 
+  const movieHits = rankMovies(q, qPy)
+  const guestHits = rankGuests(q, qPy)
+  const directorHits = rankDirectors(q, qPy)
+
   return {
-    movies: rankMovies(q, qPy).map((h) => h.item),
-    guests: rankGuests(q, qPy).map((h) => h.item),
-    directors: rankDirectors(q, qPy).map((h) => h.item),
+    movies: movieHits.map((h) => h.item),
+    guests: guestHits.map((h) => h.item),
+    directors: directorHits.map((h) => h.item),
     episodes: episodeHits.map((h) => h.item),
+    topScores: {
+      movies: movieHits[0]?.score ?? Infinity,
+      guests: guestHits[0]?.score ?? Infinity,
+      directors: directorHits[0]?.score ?? Infinity,
+      episodes: episodeHits[0]?.score ?? Infinity,
+    },
   }
 }
