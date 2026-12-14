@@ -155,27 +155,77 @@ export interface SearchResults {
   episodes: Episode[]
 }
 
+/** 期号归一化：忽略大小写、点号、间隔号、连字符与空白 */
+function normalizeEpCode(s: string): string {
+  return s.toLowerCase().replace(/[\s.·\-_]/g, '')
+}
+
+/** 系列优先级：裸数字查询时长节目优先，其次特别期，再马后炮、耳旁风 */
+function seriesPriority(s: Episode['series']): number {
+  if (s === 'main') return 0
+  if (s === 'sp') return 1
+  if (s === 'ma' || s === 'ma-sp' || s === 'ma-x') return 2
+  if (s === 'er' || s === 'er-sp' || s === 'er-zt' || s === 'er-x') return 3
+  return 4
+}
+
+/**
+ * 期号/期数匹配评分：越小越靠前，null 表示不匹配。
+ * 0 = 归一化期号完全一致（ma146 = MA.146）
+ * 1 = 显式系列前缀 + 精确期数（no/ma/er/sp）
+ * 2 = 显式系列前缀 + 期号前缀（ma14 → MA.146）
+ * 3+ = 裸数字精确匹配期数，长节目优先
+ */
+function episodeCodeScore(e: Episode, q2: string): number | null {
+  const label = normalizeEpCode(epLabel(e))
+  if (label === q2) return 0
+  const m = /^(no|ma|er|sp)(\d+)$/.exec(q2)
+  if (m) {
+    const [, prefix, digits] = m
+    const num = parseInt(digits, 10)
+    const sameSeries =
+      (prefix === 'no' && e.series === 'main') ||
+      (prefix === 'ma' && e.series === 'ma') ||
+      (prefix === 'er' && e.series === 'er') ||
+      (prefix === 'sp' && e.series === 'sp')
+    if (!sameSeries) return null
+    if (prefix === 'sp' ? e.sp === num : e.no === num) return 1
+    if (label.startsWith(q2)) return 2
+    return null
+  }
+  if (/^\d+$/.test(q2)) {
+    const num = parseInt(q2, 10)
+    if (e.no === num || e.sp === num) return 3 + seriesPriority(e.series)
+  }
+  return null
+}
+
 export function searchAll(query: string): SearchResults {
   const q = query.trim().toLowerCase()
   if (!q) return { movies: [], guests: [], directors: [], episodes: [] }
   const hit = (s: string) => s.toLowerCase().includes(q)
+  const q2 = normalizeEpCode(q)
+
+  const episodeHits: { episode: Episode; score: number }[] = []
+  for (const e of episodes) {
+    const codeScore = episodeCodeScore(e, q2)
+    const titleHit = hit(e.title)
+    if (codeScore === null && !titleHit) continue
+    episodeHits.push({ episode: e, score: codeScore ?? 20 })
+  }
+  episodeHits.sort(
+    (a, b) =>
+      a.score - b.score ||
+      byDateDesc(a.episode, b.episode) ||
+      a.episode.id.localeCompare(b.episode.id),
+  )
+
   return {
     movies: movies.filter(
       (m) => hit(m.title) || hit(m.py) || (m.originalTitle && hit(m.originalTitle)),
     ),
     guests: guests.filter((g) => hit(g.name)),
     directors: directors.filter((d) => hit(d.zh) || (d.en && hit(d.en))),
-    episodes: episodes.filter((e) => {
-      if (hit(e.title)) return true
-      const q2 = q.replace(/[.\s]/g, '')
-      const label = epLabel(e).toLowerCase().replace(/[.\s·]/g, '')
-      if (label === q2) return true
-      // 支持 "ma146"、"no239"、"239" 直接命中
-      if (/^(ma|no|sp)?\d{1,3}$/.test(q2)) {
-        const num = parseInt(q2.replace(/^(ma|no|sp)/, ''), 10)
-        return e.no === num || e.sp === num
-      }
-      return false
-    }),
+    episodes: episodeHits.map((h) => h.episode),
   }
 }
